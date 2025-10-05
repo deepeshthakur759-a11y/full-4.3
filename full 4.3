@@ -1,0 +1,148 @@
+const express = require('express');
+const app = express();
+const port = 3000;
+
+app.use(express.json());
+
+const LOCK_DURATION_MS = 60_000;
+
+let seats = [];
+const lockTimers = new Map();
+
+function createSeats(rows = 5, cols = 8) {
+    let id = 1;
+    for (let r = 1; r <= rows; r++) {
+        for (let c = 1; c <= cols; c++) {
+            seats.push({
+                id: id++,
+                row: r,
+                number: c,
+                status: 'available',
+                lockedBy: null,
+                lockExpiresAt: null,
+                bookedBy: null
+            });
+        }
+    }
+}
+
+function releaseLock(seat) {
+    if (!seat) return;
+    seat.status = seat.status === 'booked' ? 'booked' : 'available';
+    seat.lockedBy = null;
+    seat.lockExpiresAt = null;
+    const t = lockTimers.get(seat.id);
+    if (t) {
+        clearTimeout(t);
+        lockTimers.delete(seat.id);
+    }
+}
+
+function ensureLockState(seat) {
+    if (!seat.lockExpiresAt) return;
+    if (Date.now() >= seat.lockExpiresAt) releaseLock(seat);
+}
+
+createSeats(5, 8);
+
+app.get('/seats', (req, res) => {
+    const view = seats.map(s => {
+        ensureLockState(s);
+        return {
+            id: s.id,
+            row: s.row,
+            number: s.number,
+            status: s.status,
+            lockedBy: s.lockedBy,
+            lockExpiresAt: s.lockExpiresAt,
+            bookedBy: s.bookedBy
+        };
+    });
+    res.json(view);
+});
+
+app.get('/seats/:id', (req, res) => {
+    const id = parseInt(req.params.id);
+    const seat = seats.find(s => s.id === id);
+    if (!seat) return res.status(404).json({ message: 'Seat not found' });
+    ensureLockState(seat);
+    res.json({
+        id: seat.id,
+        row: seat.row,
+        number: seat.number,
+        status: seat.status,
+        lockedBy: seat.lockedBy,
+        lockExpiresAt: seat.lockExpiresAt,
+        bookedBy: seat.bookedBy
+    });
+});
+
+app.post('/lock', (req, res) => {
+    const { seatId, userId } = req.body;
+    if (!seatId || !userId) return res.status(400).json({ message: 'seatId and userId required' });
+    const seat = seats.find(s => s.id === parseInt(seatId));
+    if (!seat) return res.status(404).json({ message: 'Seat not found' });
+    ensureLockState(seat);
+    if (seat.status === 'booked') return res.status(409).json({ message: 'Seat already booked' });
+    if (seat.status === 'locked') {
+        if (seat.lockedBy === userId) {
+            return res.status(200).json({ message: 'Seat already locked by you', seatId: seat.id, lockExpiresAt: seat.lockExpiresAt });
+        }
+        return res.status(409).json({ message: 'Seat is locked by another user' });
+    }
+    seat.status = 'locked';
+    seat.lockedBy = userId;
+    seat.lockExpiresAt = Date.now() + LOCK_DURATION_MS;
+    const t = setTimeout(() => {
+        const s = seats.find(x => x.id === seat.id);
+        releaseLock(s);
+    }, LOCK_DURATION_MS);
+    lockTimers.set(seat.id, t);
+    res.status(200).json({ message: 'Seat locked', seatId: seat.id, lockedBy: seat.lockedBy, lockExpiresAt: seat.lockExpiresAt });
+});
+
+app.post('/confirm', (req, res) => {
+    const { seatId, userId } = req.body;
+    if (!seatId || !userId) return res.status(400).json({ message: 'seatId and userId required' });
+    const seat = seats.find(s => s.id === parseInt(seatId));
+    if (!seat) return res.status(404).json({ message: 'Seat not found' });
+    ensureLockState(seat);
+    if (seat.status === 'booked') return res.status(409).json({ message: 'Seat already booked' });
+    if (seat.status !== 'locked') return res.status(400).json({ message: 'Seat is not locked' });
+    if (seat.lockedBy !== userId) return res.status(403).json({ message: 'You do not own the lock for this seat' });
+    seat.status = 'booked';
+    seat.bookedBy = userId;
+    seat.lockedBy = null;
+    seat.lockExpiresAt = null;
+    const t = lockTimers.get(seat.id);
+    if (t) {
+        clearTimeout(t);
+        lockTimers.delete(seat.id);
+    }
+    res.status(200).json({ message: 'Seat booked successfully', seatId: seat.id, bookedBy: userId });
+});
+
+app.post('/unlock', (req, res) => {
+    const { seatId, userId } = req.body;
+    if (!seatId || !userId) return res.status(400).json({ message: 'seatId and userId required' });
+    const seat = seats.find(s => s.id === parseInt(seatId));
+    if (!seat) return res.status(404).json({ message: 'Seat not found' });
+    ensureLockState(seat);
+    if (seat.status !== 'locked') return res.status(400).json({ message: 'Seat is not locked' });
+    if (seat.lockedBy !== userId) return res.status(403).json({ message: 'You do not own the lock for this seat' });
+    releaseLock(seat);
+    res.status(200).json({ message: 'Lock released', seatId: seat.id });
+});
+
+app.post('/reset', (req, res) => {
+    seats.forEach(s => {
+        releaseLock(s);
+        s.status = 'available';
+        s.bookedBy = null;
+    });
+    res.json({ message: 'All seats reset to available' });
+});
+
+app.listen(port, () => {
+    console.log(`Ticket booking server running at http://localhost:${port}`);
+});
